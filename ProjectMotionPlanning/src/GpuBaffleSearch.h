@@ -27,6 +27,10 @@ public:
     bool evaluate(const std::vector<GpuBaffleTask>& tasks,std::vector<double>& scores);
     bool solveIk(const GpuSerialIkModel& model,const std::vector<GpuIkTask>& tasks,
         std::vector<GpuIkRoot>& roots,int iterations,double positionTolerance,double orientationTolerance,double damping,double step);
+    // Row-major 3x4 base, then 29 doubles per joint (parent, child, axis, type, DOF).
+    // Each output row contains two row-major 3x4 branch poses.
+    std::vector<double> coordinatedForward(const std::vector<double>& model,
+        int split, int dofs, const std::vector<double>& coordinates);
     nlohmann::json status() const;
 private:
     class Impl;

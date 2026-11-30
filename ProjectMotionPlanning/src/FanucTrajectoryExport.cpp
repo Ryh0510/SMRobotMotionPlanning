@@ -83,6 +83,10 @@ namespace motion_planning
             }
             const std::size_t count = cartesian ? plan.cartesianControlPoints.points.size() : plan.trajectory.points.size();
             if(count == 0) throw std::runtime_error("A Cartesian trajectory is required.");
+            if(!options.pointCnt.empty() && (options.pointCnt.size() != count ||
+                std::any_of(options.pointCnt.begin(), options.pointCnt.end(), [](int cnt) { return cnt < 0 || cnt > 100; }))) {
+                throw std::runtime_error("FANUC CNT values must be in 0-100 and match the point count.");
+            }
             std::ostringstream out;
             out.imbue(std::locale::classic());
             out << "/PROG  " << options.programName << "\r\n/ATTR\r\n"
@@ -93,7 +97,14 @@ namespace motion_planning
                 << "DEFAULT_GROUP\t= 1,*,*,*,*;\r\n/MN\r\n"
                 << "   1:  UFRAME_NUM=2 ;\r\n   2:  UTOOL_NUM=1 ;\r\n";
             for(std::size_t i = 0; i < count; ++i) {
-                out << "   " << i + 3 << ":  L P[" << i + 1 << "] 400mm/sec CNT100    ;\r\n";
+                double speed = 400.0;
+                if(cartesian && options.preserveCartesianSpeed) {
+                    const double imported = plan.cartesianControlPoints.points[i].linearSpeed * 1000.0;
+                    if(std::isfinite(imported) && imported > 0.0) speed = imported;
+                }
+                const int cnt = options.pointCnt.empty() ? 100 : options.pointCnt[i];
+                out << "   " << i + 3 << ":  L P[" << i + 1 << "] "
+                    << speed << "mm/sec CNT" << cnt << "    ;\r\n";
             }
             out << "/POS\r\n" << std::fixed << std::setprecision(3);
             Eigen::Vector3d previous = Eigen::Vector3d::Zero();

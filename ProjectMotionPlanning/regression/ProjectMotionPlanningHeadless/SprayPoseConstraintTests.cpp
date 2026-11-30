@@ -39,10 +39,30 @@ int main() {
             check((out.translation()+(d+.01)*out.linear()*axis-hit).norm()<1e-12,"Legacy anchor retained");
             ++checks;
         }
+        for(const Eigen::Vector3d axis:std::vector<Eigen::Vector3d>{Eigen::Vector3d::UnitZ(),Eigen::Vector3d(1,2,-3).normalized()})
+        for(double offset:{-.1,0.,.2}) {
+            Eigen::Isometry3d a=Eigen::Isometry3d::Identity(),b;
+            a.linear()=Eigen::AngleAxisd(.7,Eigen::Vector3d::UnitX()).toRotationMatrix();a.translation()=Eigen::Vector3d(.1,.2,.3);
+            o.poseConstraint=SprayPoseConstraint::FixedOffsetContour;o.contourOffset=offset;
+            const Eigen::Vector3d angles(.4,-.2,.7);
+            check(detail::constrainedSprayPose(a,axis,nan,angles,0,o,b),"Offset contour constrains even missing-ray transfers");
+            const Eigen::Vector3d anchor=a.translation()+offset*a.linear()*axis;
+            check((b.translation()+offset*b.linear()*axis-anchor).norm()<1e-12,"Signed offset anchor exactly preserved");
+            check((detail::sprayPoseAngles(a.linear().transpose()*b.linear(),axis)-angles).norm()<1e-12,"Swing twist reconstruction");
+            check(!detail::constrainedSprayPose(a,axis,nan,angles,.001,o,b),"Offset contour rejects distance shift");
+            detail::constrainedSprayPose(a,axis,nan,angles,0,o,b);
+            const double bound=detail::offsetContourChordBound(a.linear(),b.linear(),axis,offset);
+            for(int k=0;k<=1000;++k) {
+                const double f=k/1000.;const auto rotation=Eigen::Quaterniond(a.linear()).slerp(f,Eigen::Quaterniond(b.linear()));
+                const Eigen::Vector3d point=(1-f)*a.translation()+f*b.translation()+offset*(rotation*axis);
+                check((point-anchor).norm()<=bound+1e-12,"Continuous chord bound encloses every sampled offset");
+            }
+            check(detail::offsetContourChordBound(a.linear(),a.linear()*Eigen::AngleAxisd(2.8,axis).toRotationMatrix(),axis,offset)<1e-14,"Pure roll needs no offset supports");
+        }
         Eigen::Isometry3d ref=Eigen::Isometry3d::Identity(),out;
         check(!detail::constrainedSprayPose(ref,Eigen::Vector3d(0,0,2),.1,Eigen::Vector3d::Zero(),0,o,out),"Nonunit axis rejected");
         check(!detail::constrainedSprayPose(ref,Eigen::Vector3d::UnitZ(),.1,Eigen::Vector3d(nan,0,0),0,o,out),"Nonfinite angles rejected");
-        o.allowNonSprayingTransitions=false;
+        o.poseConstraint=SprayPoseConstraint::SurfacePivotAdjustableDistance;o.allowNonSprayingTransitions=false;
         check(!detail::constrainedSprayPose(ref,Eigen::Vector3d::UnitZ(),nan,Eigen::Vector3d::Zero(),0,o,out),"Forbidden transfer rejected");
         std::cout<<checks<<" arbitrary-axis/ref-frame/range geometry cases passed\n";return 0;
     } catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}

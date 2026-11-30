@@ -8,6 +8,7 @@
 #include <Eigen/Geometry>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cerrno>
 #include <cmath>
@@ -16,6 +17,7 @@
 #include <iterator>
 #include <regex>
 #include <sstream>
+#include <string_view>
 #include <string>
 #include <utility>
 
@@ -1133,6 +1135,117 @@ namespace motion_planning
             return finalizeImportedPlan(path, options, std::move(plan), kind);
         }
 
+        Eigen::Isometry3d candidatePose(const Json& point)
+        {
+            const auto position = point.at("position_m").get<std::array<double, 3>>();
+            const auto rotation = point.at("quaternion_xyzw").get<std::array<double, 4>>();
+            if(point.at("position_m").size() != position.size() ||
+                point.at("quaternion_xyzw").size() != rotation.size()) {
+                throw std::runtime_error("Invalid candidate pose dimensions.");
+            }
+            Eigen::Isometry3d pose = Eigen::Isometry3d::Identity();
+            pose.translation() = Eigen::Vector3d(position.data());
+            const Eigen::Quaterniond orientation(rotation[3], rotation[0], rotation[1], rotation[2]);
+            if(!pose.translation().allFinite() || !orientation.coeffs().allFinite() ||
+                std::abs(orientation.squaredNorm() - 1.0) > 1e-6) {
+                throw std::runtime_error("Invalid candidate position or quaternion.");
+            }
+            pose.linear() = orientation.normalized().toRotationMatrix();
+            return pose;
+        }
+
+        TrajectoryImportResult importCandidateArchive(
+            const std::filesystem::path& path, const TrajectoryImportOptions& options)
+        {
+            try {
+                std::ifstream input(path, std::ios::binary);
+                if(!input) return failure("open_failed", "Cannot open the candidate archive.");
+                const auto archive = Json::parse(input);
+                const auto& points = archive.at("points");
+                const auto& layers = archive.at("candidate_layers");
+                constexpr std::size_t maxPosesPerLayer = 51;
+                if(archive.at("candidate_format") != "rws.free.oringe" ||
+                    archive.at("candidate_format_version") != 1 || !points.is_array() || points.empty() ||
+                    !layers.is_array() || layers.size() != points.size()) {
+                    return failure("invalid_candidate_archive", "Invalid free.oringe trajectory archive.");
+                }
+                const auto frame = archive.value("frame", std::string("user"));
+                const auto workpieceId = archive.value("workpiece_id", std::string());
+                auto worldFromFrame = std::optional<Eigen::Isometry3d>{Eigen::Isometry3d::Identity()};
+                if(frame != "world") {
+                    worldFromFrame = options.resolveCandidateFrame
+                        ? options.resolveCandidateFrame(frame, workpieceId) : std::nullopt;
+                }
+                if(!worldFromFrame || !worldFromFrame->matrix().allFinite()) {
+                    return failure("candidate_frame_unavailable", "The candidate archive's coordinate frame is unavailable.");
+                }
+
+                StoredMotionPlan plan;
+                plan.robotId = options.robotId;
+                plan.jointNames = options.jointNames;
+                auto retainedLayers = Json::array();
+                auto& controls = plan.cartesianControlPoints.points;
+                controls.reserve(points.size());
+                double previousSourceTime = 0.0;
+                for(std::size_t i = 0; i < points.size(); ++i) {
+                    const auto& layer = layers.at(i);
+                    const auto& poses = layer.at("poses");
+                    if(layer.at("point_index") != i || !poses.is_array() || poses.empty() ||
+                        poses.size() > maxPosesPerLayer || !poses.front().value("original", false)) {
+                        throw std::runtime_error("Invalid candidate trajectory layer.");
+                    }
+                    auto retainedPoses = Json::array();
+                    for(const auto& pose : poses) {
+                        const auto& point = pose.at("point");
+                        candidatePose(point);
+                        retainedPoses.push_back({
+                            {"position_m", point.at("position_m")},
+                            {"quaternion_xyzw", point.at("quaternion_xyzw")},
+                            {"original", pose.value("original", false)}});
+                    }
+                    retainedLayers.push_back(std::move(retainedPoses));
+
+                    const auto& source = points.at(i);
+                    robottrajectory::TimedCartesianPoint point;
+                    point.tcpPose = *worldFromFrame * candidatePose(source);
+                    const auto command = source.value("source", Json::object());
+                    if(command.value("speed_unit", std::string()) == "mm/sec") {
+                        point.linearSpeed = command.value("speed", 0.0) * .001;
+                        if(!std::isfinite(point.linearSpeed) || point.linearSpeed <= 0.0) {
+                            throw std::runtime_error("Invalid candidate trajectory speed.");
+                        }
+                    }
+                    double fallbackTime = 0.0;
+                    if(!controls.empty()) {
+                        const auto length = (point.tcpPose.translation() - controls.back().tcpPose.translation()).norm();
+                        const auto step = point.linearSpeed > 0.0 && length > 1e-9
+                            ? length / point.linearSpeed : options.defaultTimeStep;
+                        fallbackTime = previousSourceTime + step;
+                    }
+                    const double sourceTime = source.value("time_s", fallbackTime);
+                    if(!std::isfinite(sourceTime) || (!controls.empty() && sourceTime <= previousSourceTime)) {
+                        throw std::runtime_error("Candidate trajectory times must increase.");
+                    }
+                    point.time = controls.empty() ? 0.0 : controls.back().time + (sourceTime - previousSourceTime);
+                    previousSourceTime = sourceTime;
+                    if(!point.tcpPose.matrix().allFinite() || !std::isfinite(point.time)) {
+                        throw std::runtime_error("Candidate trajectory exceeds the supported pose or time range.");
+                    }
+                    controls.push_back(std::move(point));
+                }
+                // Retain geometry only. Archived joints and qualification refer to a different scene.
+                plan.optimizationMetadata = Json{{"candidate_archive", {
+                    {"status", "imported_unverified"}, {"frame", frame}, {"workpiece_id", workpieceId},
+                    {"poses", std::move(retainedLayers)}}}}.dump();
+                auto result = finalizeImportedPlan(path, options, std::move(plan), TrajectoryImportDataKind::CandidateArchive);
+                if(result.success) addWarning(result, "candidate_unverified",
+                    "Candidate archive imported. Optimize it to check the trajectory in the current scene.");
+                return result;
+            } catch(const std::exception& error) {
+                return failure("invalid_candidate_archive", error.what());
+            }
+        }
+
         TrajectoryImportResult importJointTableFile(
             const std::filesystem::path& path,
             const TrajectoryImportOptions& options,
@@ -1234,6 +1347,12 @@ namespace motion_planning
             return failure("path_not_found", "Trajectory file does not exist: " + pathToString(path));
         }
 
+        const auto filename = lowerCopy(path.filename().generic_u8string());
+        constexpr std::string_view candidateSuffix = ".oringe.txt";
+        if(filename.size() >= candidateSuffix.size() &&
+            filename.compare(filename.size() - candidateSuffix.size(), candidateSuffix.size(), candidateSuffix) == 0) {
+            return importCandidateArchive(path, options);
+        }
         const std::string extension = lowerCopy(path.extension().generic_u8string());
         if(extension == ".ls") {
             auto parsed = detail::importFanucLs(path, options);

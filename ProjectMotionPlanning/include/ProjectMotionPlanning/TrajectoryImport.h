@@ -3,6 +3,8 @@
 #include <MotionPlanningCore/MotionPlanning.h>
 
 #include <filesystem>
+#include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -12,7 +14,8 @@ namespace motion_planning
     {
         Unknown,
         JointTrajectory,
-        CartesianControlPoints
+        CartesianControlPoints,
+        CandidateArchive
     };
 
     struct TrajectoryImportOptions
@@ -24,6 +27,10 @@ namespace motion_planning
         double defaultTimeStep = 0.1;
         double defaultDuration = 10.0;
         double cartesianPositionScale = 0.001;
+        bool allowFanucCartesianEntry = false;
+        // Resolve the archive's coordinate frame to the current project's world frame.
+        std::function<std::optional<Eigen::Isometry3d>(const std::string& frame,
+            const std::string& workpieceId)> resolveCandidateFrame;
     };
 
     struct TrajectoryImportDiagnostic

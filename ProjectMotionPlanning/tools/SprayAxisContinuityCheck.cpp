@@ -18,6 +18,45 @@ void require(bool condition,const char* message) {
     if(!condition)throw std::runtime_error(message);
     std::cout<<"[OK] "<<message<<'\n';
 }
+void sourcePreparationTests(const simulation_project::ProjectDocument& document,const std::filesystem::path& base,
+    motion_planning::StoredMotionPlan input,motion_planning::SprayAxisContinuityOptions options,const std::filesystem::path& output) {
+    using namespace motion_planning;std::string error,link;Eigen::Isometry3d tcp;
+    options.workers=1; // This two-control input-preparation regression needs one isolated worker.
+    require(input.cartesianControlPoints.points.size()>=2,"Source-preparation fixture has Cartesian controls");
+    input.cartesianControlPoints.points.resize(2);input.trajectory.points.clear();
+    ProjectPlanningRequest request;request.robotId=input.robotId;request.jointNames=input.jointNames;
+    request.collisionDetectorIds=options.collisionDetectorIds;request.enforceJointPositionLimits=false;
+    auto scene=ProjectPlanningSceneBuilder::build(document,base,request,&error);require(bool(scene),"Source-preparation scene loads");
+    require(resolvePlanningTcp(document,input.robotId,link,tcp,error),"Source-preparation TCP resolves");
+    const auto sampler=CartesianMotionSampler::create(*scene,link,tcp,error);require(bool(sampler),"Source-preparation sampler builds");
+    CartesianIkOptions ik;ik.robotId=input.robotId;ik.jointNames=input.jointNames;
+    for(const auto& j:document.robots.front().initialJoints)ik.seedJoints.push_back(j.value);
+    ik.worldForwardKinematics=[&](const auto& q){return sampler->forward(q);};
+    ik.worldJacobian=[&](const auto& q){return sampler->jacobian(q);};
+    ik.maxIterations=1000;ik.tolerance=1e-10;ik.stepSize=1;ik.damping=.001;
+    const auto solved=ProjectTrajectoryInverseKinematics::solveCartesianControlPoints(document,input,ik);
+    require(solved.success,"Strict reference IK succeeds");
+    const auto reference=ProjectSprayAxisContinuityService::repair(document,base,input,options);
+    require(reference.success,"Cartesian-only reference completes continuous validation");
+    auto approximate=solved.plan;approximate.trajectory.points.front().q[0]+=1e-7;
+    const auto originalApproximate=approximate.trajectory.points;
+    const auto refined=ProjectSprayAxisContinuityService::repair(document,base,approximate,options);
+    require(refined.success && nlohmann::json::parse(refined.statistics).value("source_ik_precision_refined",false),"Ordinary-precision cache automatically rebuilds strict source IK");
+    require(refined.plan.trajectory.points.size()==reference.plan.trajectory.points.size(),"Rebuilt source retains exact output count");
+    for(std::size_t i=0;i<reference.plan.trajectory.points.size();++i)
+        require(refined.plan.trajectory.points[i].q==reference.plan.trajectory.points[i].q &&
+            refined.plan.trajectory.points[i].time==reference.plan.trajectory.points[i].time,"Rebuilt source has identical output joints and time");
+    require(approximate.trajectory.points.front().q==originalApproximate.front().q,"Source cache in caller remains unchanged");
+    const auto precise=ProjectSprayAxisContinuityService::repair(document,base,solved.plan,options);
+    require(precise.success && !nlohmann::json::parse(precise.statistics).contains("source_ik_precision_refined"),"Already precise source is retained");
+    auto incompatible=solved.plan;incompatible.trajectory.points.front().q[0]+=.01;
+    const auto rejected=ProjectSprayAxisContinuityService::repair(document,base,incompatible,options);
+    require(!rejected.success && rejected.plan.trajectory.empty() &&
+        nlohmann::json::parse(rejected.statistics).at("source_pose_mismatch").at("control_one_based")==1,
+        "Real pose mismatch stays rejected with point and error diagnostics");
+    std::ofstream file(output/"source_preparation_tests.json");file<<nlohmann::json{{"success",true},{"ordinary_precision_refined",true},
+        {"strict_source_retained",true},{"output_identical",true},{"caller_unchanged",true},{"true_mismatch_rejected",true}}.dump(2);
+}
 void boundTests(const simulation_project::ProjectDocument& document,const std::filesystem::path& base,
     const motion_planning::StoredMotionPlan& plan,const std::vector<std::string>& detectors) {
     using namespace motion_planning;
@@ -136,8 +175,10 @@ int main(int argc,char** argv) {
         const bool failureTests=argc>=2 && std::string(argv[1])=="--failure-tests";
         const bool inspect=argc>=2 && std::string(argv[1])=="--inspect";
         const bool bounds=argc>=2 && std::string(argv[1])=="--bound-tests";
-        if(failureTests || inspect || bounds){--argc;++argv;}
-        if(argc<4)throw std::runtime_error("Usage: SprayAxisContinuityCheck project trajectory output [joint-step-rad] [clearance-mm] [max-roll-deg] [max-tilt-deg] [tcp-adjustment-mm] [maximum-output-controls] [fixed|pivot|flexible]");
+        const bool cachedIk=argc>=2 && std::string(argv[1])=="--cached-ik";
+        const bool sourceTests=argc>=2 && std::string(argv[1])=="--source-tests";
+        if(failureTests || inspect || bounds || cachedIk || sourceTests){--argc;++argv;}
+        if(argc<4)throw std::runtime_error("Usage: SprayAxisContinuityCheck project trajectory output [joint-step-rad] [clearance-mm] [max-roll-deg] [max-tilt-deg] [tcp-adjustment-mm] [maximum-output-controls] [fixed|pivot|flexible|contour] [signed-offset-mm] [contour-tolerance-mm]");
         std::cout<<std::unitbuf;
         const auto project=std::filesystem::absolute(std::filesystem::u8path(argv[1]));
         const auto output=std::filesystem::absolute(std::filesystem::u8path(argv[3]));std::filesystem::create_directories(output);
@@ -145,7 +186,7 @@ int main(int argc,char** argv) {
         if(!simulation_project::loadProjectDocument(project,document,&error) || document.robots.empty())throw std::runtime_error(error);
         motion_planning::TrajectoryImportOptions import;import.robotId=document.robots.front().id;
         for(const auto& joint:document.robots.front().initialJoints)import.jointNames.push_back(joint.jointName);
-        const auto source=motion_planning::ProjectTrajectoryImporter::importFile(std::filesystem::u8path(argv[2]),import);
+        auto source=motion_planning::ProjectTrajectoryImporter::importFile(std::filesystem::u8path(argv[2]),import);
         if(!source.success)throw std::runtime_error(source.message());
         motion_planning::SprayAxisContinuityOptions options;
         options.collisionDetectorIds=motion_planning::ProjectCdfQpTrajectoryRepairService::distanceDetectorIds(document,import.robotId);
@@ -160,9 +201,39 @@ int main(int argc,char** argv) {
             if(mode=="fixed")options.poseConstraint=motion_planning::SprayPoseConstraint::FixedTcp;
             else if(mode=="pivot")options.poseConstraint=motion_planning::SprayPoseConstraint::SurfacePivotFixedDistance;
             else if(mode=="flexible")options.poseConstraint=motion_planning::SprayPoseConstraint::SurfacePivotAdjustableDistance;
-            else throw std::runtime_error("Pose mode must be fixed, pivot or flexible.");
+            else if(mode=="contour")options.poseConstraint=motion_planning::SprayPoseConstraint::FixedOffsetContour;
+            else throw std::runtime_error("Pose mode must be fixed, pivot, flexible or contour.");
         }
+        if(argc>11)options.contourOffset=std::stod(argv[11])*.001;
+        if(argc>12)options.maximumContourError=std::stod(argv[12])*.001;
         options.progress=[](const std::string& message){std::cout<<message<<'\n';};
+        if(sourceTests){sourcePreparationTests(document,project.parent_path(),source.plan,options,output);return 0;}
+        if(cachedIk) {
+            motion_planning::ProjectPlanningRequest request;request.robotId=import.robotId;request.jointNames=import.jointNames;
+            request.collisionDetectorIds=options.collisionDetectorIds;request.enforceJointPositionLimits=false;
+            auto scene=motion_planning::ProjectPlanningSceneBuilder::build(document,project.parent_path(),request,&error);
+            if(!scene)throw std::runtime_error(error);
+            std::string link;Eigen::Isometry3d tcp;
+            if(!motion_planning::resolvePlanningTcp(document,import.robotId,link,tcp,error))throw std::runtime_error(error);
+            const auto sampler=motion_planning::CartesianMotionSampler::create(*scene,link,tcp,error);
+            if(!sampler)throw std::runtime_error(error);
+            motion_planning::CartesianIkOptions ik;ik.robotId=import.robotId;ik.jointNames=import.jointNames;
+            for(const auto& j:document.robots.front().initialJoints)ik.seedJoints.push_back(j.value);
+            ik.maxIterations=5000;ik.tolerance=1e-6;ik.stepSize=1;ik.damping=.001;
+            ik.worldForwardKinematics=[&](const auto& q){return sampler->forward(q);};
+            const auto solved=motion_planning::ProjectTrajectoryInverseKinematics::solveCartesianControlPoints(document,source.plan,ik);
+            if(!solved.success)throw std::runtime_error("Ordinary GUI-precision IK failed");
+            source.plan=solved.plan;double position=0,angle=0;std::size_t inconsistent=0;
+            for(std::size_t i=0;i<source.plan.trajectory.points.size();++i) {
+                const auto actual=sampler->forward(source.plan.trajectory.points[i].q);const auto& expected=source.plan.cartesianControlPoints.points[i].tcpPose;
+                const double p=(actual.translation()-expected.translation()).norm();
+                const double a=Eigen::Quaterniond(actual.linear()).angularDistance(Eigen::Quaterniond(expected.linear()));
+                position=std::max(position,p);angle=std::max(angle,a);if(p>1e-8 || a>1e-8)++inconsistent;
+            }
+            nlohmann::json measured={{"maximum_position_error_m",position},{"maximum_orientation_error_rad",angle},{"points_above_continuity_tolerance",inconsistent},{"ordinary_ik_tolerance",ik.tolerance}};
+            {std::ofstream file(output/"cached_ik_measurement.json");file<<measured.dump(2);}
+            std::cout<<"Ordinary IK cached source: "<<measured.dump()<<'\n';
+        }
         if(bounds){boundTests(document,project.parent_path(),source.plan,options.collisionDetectorIds);return 0;}
         if(inspect) {
             motion_planning::ProjectPlanningRequest request;request.robotId=import.robotId;request.jointNames=import.jointNames;
@@ -230,7 +301,7 @@ int main(int argc,char** argv) {
             require(process["points"].size()==result.plan.trajectory.points.size(),"Process rows follow sparse output controls");
             for(std::size_t i=0;i<result.plan.trajectory.points.size();++i) {
                 const auto pose=sampler->forward(result.plan.trajectory.points[i].q);double distance;
-                if(surface.hit(pose.translation(),pose.linear().col(2),distance))
+                if(surface.hit(pose.translation(),pose.linear()*(options.poseConstraint==motion_planning::SprayPoseConstraint::FixedOffsetContour && options.contourOffset<0?-options.sprayAxis:options.sprayAxis),distance))
                     require(std::abs(process["points"][i].at("distance").get<double>()-distance)<1e-8,"Process spray distance matches the adjusted output pose");
                 else require(!process["points"][i].contains("distance") && !process["points"][i].value("spray",true),"Transfer row clears stale spray distance");
             }

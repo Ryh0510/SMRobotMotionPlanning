@@ -31,7 +31,7 @@ public:
     using Ptr=unsigned long long;
     HMODULE driver=nullptr,rtc=nullptr,builtins=nullptr;
     int gpuOrdinal=0;void* stream=nullptr;
-    void* context=nullptr;void* module=nullptr;void* function=nullptr;void* ikFunction=nullptr;
+    void* context=nullptr;void* module=nullptr;void* function=nullptr;void* ikFunction=nullptr;void* coordinatedFunction=nullptr;
 #define FN(name,signature) using name##_t=int(__stdcall*)signature; name##_t name=nullptr
     FN(cuInit,(unsigned));FN(cuDeviceGet,(int*,int));FN(cuDeviceGetName,(char*,int,int));
     FN(cuDeviceGetAttribute,(int*,int,int));FN(cuDevicePrimaryCtxRetain,(void**,int));
@@ -131,6 +131,7 @@ public:
             gpuOrdinal=gpu;check(cuDevicePrimaryCtxRetain(&context,gpu),"cuDevicePrimaryCtxRetain");
             check(cuCtxPushCurrent_v2(context),"cuCtxPushCurrent initialize");
             try {check(cuStreamCreate(&stream,1),"cuStreamCreate nonblocking");check(cuModuleLoadDataEx(&module,ptx.data(),0,nullptr,nullptr),"cuModuleLoadData");check(cuModuleGetFunction(&function,module,"scoreMesh"),"cuModuleGetFunction");check(cuModuleGetFunction(&ikFunction,module,"solveSerialIk"),"cuModuleGetFunction IK");
+                check(cuModuleGetFunction(&coordinatedFunction,module,"coordinatedFk"),"cuModuleGetFunction coordinated FK");
                 upload(mesh,triangles.data(),triangles.size()*sizeof(double));upload(contours,edges.data(),edges.size()*sizeof(double));
             }catch(...){void* popped=nullptr;cuCtxPopCurrent_v2(&popped);throw;}
             void* popped=nullptr;check(cuCtxPopCurrent_v2(&popped),"cuCtxPopCurrent");ready=true;
@@ -212,6 +213,54 @@ bool GpuBaffleSearch::evaluate(const std::vector<GpuBaffleTask>& tasks,std::vect
     impl->attempted=true;impl->error="CUDA dynamic backend is available on Windows only";return false;
 #endif
 }
+std::vector<double> GpuBaffleSearch::coordinatedForward(const std::vector<double>& model,
+    int split, int dofs, const std::vector<double>& coordinates)
+{
+    std::lock_guard<std::mutex> guard(impl->mutex);
+#ifdef _WIN32
+    if(dofs <= 0 || dofs > 16 || model.size() < 12 || (model.size() - 12) % 29 != 0 ||
+        coordinates.size() % dofs != 0 || coordinates.size() / dofs > 4096) {
+        throw std::invalid_argument("Invalid coordinated GPU batch dimensions");
+    }
+    int links = static_cast<int>((model.size() - 12) / 29);
+    if(split <= 0 || split >= links || links > 64) {
+        throw std::invalid_argument("Invalid coordinated GPU model");
+    }
+    int rows = static_cast<int>(coordinates.size() / dofs);
+    if(rows == 0) return {};
+
+    impl->initialize();
+    impl->check(impl->cuCtxPushCurrent_v2(impl->context), "cuCtxPushCurrent coordinated FK");
+    std::vector<double> output;
+    try {
+        output.resize(rows * 24);
+        impl->upload(impl->ikModel, model.data(), model.size() * sizeof(double));
+        impl->upload(impl->ikInputs, coordinates.data(), coordinates.size() * sizeof(double));
+        impl->reserve(impl->ikOutputs, output.size() * sizeof(double));
+        impl->check(impl->cuStreamSynchronize(nullptr), "Coordinated FK inputs ready");
+        void* args[] = {&impl->ikModel.ptr, &split, &links, &dofs, &impl->ikInputs.ptr, &rows, &impl->ikOutputs.ptr};
+        impl->check(impl->cuLaunchKernel(impl->coordinatedFunction, (rows + 63) / 64, 1, 1,
+            64, 1, 1, 0, impl->stream, args, nullptr), "Coordinated FK launch");
+        impl->check(impl->cuStreamSynchronize(impl->stream), "Coordinated FK stream synchronize");
+        impl->check(impl->cuMemcpyDtoH_v2(output.data(), impl->ikOutputs.ptr, output.size() * sizeof(double)),
+            "Read coordinated FK poses");
+    } catch(...) {
+        void* popped = nullptr;
+        impl->cuCtxPopCurrent_v2(&popped);
+        throw;
+    }
+    void* popped = nullptr;
+    impl->check(impl->cuCtxPopCurrent_v2(&popped), "cuCtxPopCurrent coordinated FK");
+    return output;
+#else
+    (void)model;
+    (void)split;
+    (void)dofs;
+    (void)coordinates;
+    throw std::runtime_error("CUDA dynamic backend is available on Windows only");
+#endif
+}
+
 nlohmann::json GpuBaffleSearch::status() const {
     std::lock_guard<std::mutex> guard(impl->mutex);
     return {{"attempted",impl->attempted},{"available",impl->ready},{"device",impl->device},{"error",impl->error},

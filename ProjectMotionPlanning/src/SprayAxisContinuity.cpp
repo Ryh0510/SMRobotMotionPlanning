@@ -20,6 +20,7 @@
 #include <map>
 #include <set>
 #include <random>
+#include <sstream>
 
 namespace motion_planning {
 namespace {
@@ -35,6 +36,7 @@ class MoveLCertificate {
     std::vector<std::vector<std::array<double,6>>> m_levers;
     std::vector<std::vector<bool>> m_tcpRigid;
     std::vector<std::vector<std::shared_ptr<const detail::MeshSeparation>>> m_meshes;
+    detail::MeshSeparation::Workspace m_meshWorkspace;
     const CartesianMotionSampler& m_sampler;
     double m_reach;
     std::array<int,6> m_depth{};
@@ -89,6 +91,19 @@ public:
             }
             if(o.progress)o.progress("Frozen detector "+id+": "+std::to_string(snapshot.objects.size())+" objects, "+std::to_string(snapshot.pairs.size())+" pairs");
             if(snapshot.pairs.empty())continue;
+            // Identical frozen mesh detectors evaluate the same predicates in
+            // the same object/pair order. Share their completed proof only.
+            const bool duplicate=std::any_of(m_snapshots.begin(),m_snapshots.end(),[&](const auto& old) {
+                if(old.pairs!=snapshot.pairs || old.objects.size()!=snapshot.objects.size())return false;
+                for(std::size_t i=0;i<old.objects.size();++i) {
+                    const auto& a=old.objects[i];const auto& b=snapshot.objects[i];
+                    if(a.key!=b.key || a.geometry!=b.geometry || a.group!=b.group || a.mask!=b.mask ||
+                        a.geometry->shape().type!=collision::CollisionShapeType::TriangleMesh ||
+                        !(a.localTransform.matrix().array()==b.localTransform.matrix().array()).all())return false;
+                }
+                return true;
+            });
+            if(duplicate){if(o.progress)o.progress("Reusing identical frozen mesh detector proof for "+id);continue;}
             std::vector<std::array<double,6>> levers;std::vector<bool> rigid;
             std::vector<std::shared_ptr<const detail::MeshSeparation>> meshes;
             const int lastJoint=int(std::max_element(m_depth.begin(),m_depth.end())-m_depth.begin());
@@ -159,11 +174,20 @@ public:
         const auto checkBegan=std::chrono::steady_clock::now();
         const auto poseA=m_sampler.forward(a),poseB=m_sampler.forward(b);
         const Eigen::AngleAxisd rotation(poseA.linear().transpose()*poseB.linear());
+        // Dyadic parameters repeat at interval boundaries and across detectors.
+        // Cache the original sampler result exactly; no new IK or interpolation.
+        std::map<double,std::vector<double>> sampleCache;
+        const auto sampleAt=[&](double u,std::vector<double>& q,std::string& error) {
+            const auto found=sampleCache.find(u);
+            if(found!=sampleCache.end()){q=found->second;return true;}
+            if(!m_sampler.sample(a,b,u,q,error))return false;
+            sampleCache.emplace(u,q);return true;
+        };
         for(std::size_t k=0;k<m_snapshots.size();++k) {
             const auto& snapshot=m_snapshots[k];
             const auto evaluate=[&](double u,std::vector<collision::Transform3>& transforms,std::string& error) {
                 std::vector<double> q;
-                if(!m_sampler.sample(a,b,u,q,error))return false;
+                if(!sampleAt(u,q,error))return false;
                 if(!m_scene.setState(q,&error))return false;transforms.resize(snapshot.objects.size());
                 for(std::size_t i=0;i<transforms.size();++i)
                     if(!m_scene.collisionRuntime().scene().objectTransform(snapshot.objects[i].key,transforms[i])) {error="Frozen collision object disappeared.";return false;}
@@ -204,8 +228,8 @@ public:
                 // Each translational column changes by <=2*sum|dq| and each
                 // angular chart column by <=3*sum|dq|, hence 6*sqrt(13)<24.
                 std::vector<double> qmid,qa,qb;
-                if(!m_sampler.sample(a,b,middle,qmid,error) ||
-                    !m_sampler.sample(a,b,interval.from,qa,error) || !m_sampler.sample(a,b,interval.to,qb,error))
+                if(!sampleAt(middle,qmid,error) ||
+                    !sampleAt(interval.from,qa,error) || !sampleAt(interval.to,qb,error))
                     return StateValidationResult::failure("cartesian_ik_failed",error);
                 const auto pose=m_sampler.forward(qmid);
                 const Eigen::Matrix<double,6,6> worldJac=m_sampler.jacobian(qmid);
@@ -285,7 +309,7 @@ public:
                     if(gap.norm()>m_request.clearance+displacement+m_request.numericalTolerance)continue;
                     if(m_meshes[k][i]->valid() && m_meshes[k][j]->valid()) {
                         if(m_meshes[k][i]->separated(*m_meshes[k][j],transforms[i].inverse()*transforms[j],
-                            m_request.clearance+displacement+m_request.numericalTolerance))continue;
+                            m_request.clearance+displacement+m_request.numericalTolerance,m_meshWorkspace))continue;
                         // Separation of all mesh surfaces over the displacement
                         // ball prevents any crossing from the independently
                         // verified collision-free start. No nearest distance is
@@ -383,9 +407,15 @@ SprayAxisContinuityResult ProjectSprayAxisContinuityService::repair(
             throw std::runtime_error("Invalid spray-axis continuity options.");
         if(std::string(detail::sprayPoseConstraintName(o.poseConstraint))=="invalid")
             throw std::runtime_error("Invalid spray pose constraint.");
+        const bool contour=o.poseConstraint==SprayPoseConstraint::FixedOffsetContour;
+        if(contour && (!std::isfinite(o.contourOffset) || std::abs(o.contourOffset)>2. ||
+            !std::isfinite(o.maximumContourError) || o.maximumContourError<1e-6 || o.maximumContourError>.1))
+            throw std::runtime_error("Invalid fixed offset / contour tolerance.");
         const bool fixedTcp=o.poseConstraint==SprayPoseConstraint::FixedTcp;
         const bool flexibleDistance=o.poseConstraint==SprayPoseConstraint::SurfacePivotAdjustableDistance;
         const double positionBudget=fixedTcp?0.:o.maximumTcpAdjustment;
+        stats["contour_signed_offset_m"]=o.contourOffset;
+        stats["contour_tolerance_m"]=o.maximumContourError;
         stats["pose_constraint"]=detail::sprayPoseConstraintName(o.poseConstraint);
         stats["position_tolerance_m"]=1e-9;
         stats["spray_axis_rule"]=fixedTcp?"first hit and TCP fixed: axial roll only; transfer orientation may change":"surface pivot; TCP may move";
@@ -396,6 +426,30 @@ SprayAxisContinuityResult ProjectSprayAxisContinuityService::repair(
         auto scene=ProjectPlanningSceneBuilder::build(document,base,request,&error);if(!scene)throw std::runtime_error(error);
         const auto sampler=CartesianMotionSampler::create(*scene,tcp,linkFromTcp,error);if(!sampler)throw std::runtime_error(error);
         StoredMotionPlan source=input;
+        if(!source.trajectory.empty() && source.cartesianControlPoints.points.size()==source.trajectory.points.size()) {
+            // Basic Planning may attach an ordinary 1e-6 IK result to the
+            // original Cartesian controls. Such a numerical cache is not the
+            // precise source required here. Rebuild it through the same strict
+            // IK path as a Cartesian-only import, without changing any controls.
+            std::size_t approximate=0;bool ordinaryPrecisionOnly=true;
+            for(std::size_t i=0;i<source.trajectory.points.size();++i) {
+                const auto& q=source.trajectory.points[i].q;const auto& original=source.cartesianControlPoints.points[i].tcpPose;
+                if(q.size()!=6 || !original.matrix().allFinite() ||
+                    !std::all_of(q.begin(),q.end(),[](double v){return std::isfinite(v);})) {ordinaryPrecisionOnly=false;break;}
+                const auto actual=sampler->forward(q);
+                const double position=(original.translation()-actual.translation()).norm();
+                const double angle=Eigen::Quaterniond(original.linear()).angularDistance(Eigen::Quaterniond(actual.linear()));
+                if(position>1e-8 || angle>1e-8) {
+                    ++approximate;
+                    if(!std::isfinite(position) || !std::isfinite(angle) || position>1e-6 || angle>1e-6) {ordinaryPrecisionOnly=false;break;}
+                }
+            }
+            if(approximate && ordinaryPrecisionOnly) {
+                stats["source_ik_precision_refined"]=true;stats["approximate_source_ik_points"]=approximate;
+                progress("Rebuilding ordinary-precision cached IK against the original Cartesian controls; strict source and collision tolerances remain unchanged");
+                source.trajectory.points.clear();
+            }
+        }
         if(source.trajectory.empty()) {
             progress("Solving source Cartesian controls on actual robot");
             CartesianIkOptions ik;ik.robotId=input.robotId;ik.jointNames=input.jointNames;
@@ -420,9 +474,15 @@ SprayAxisContinuityResult ProjectSprayAxisContinuityService::repair(
             poses[i]=sampler->forward(p.q);
             if(input.cartesianControlPoints.points.size()==count) {
                 const auto& original=input.cartesianControlPoints.points[i].tcpPose;
-                if(!original.matrix().allFinite() || (original.translation()-poses[i].translation()).norm()>1e-8 ||
-                    Eigen::Quaterniond(original.linear()).angularDistance(Eigen::Quaterniond(poses[i].linear()))>1e-8)
-                    throw std::runtime_error("Source Cartesian controls and solved joints disagree.");
+                const double position=(original.translation()-poses[i].translation()).norm();
+                const double angle=Eigen::Quaterniond(original.linear()).angularDistance(Eigen::Quaterniond(poses[i].linear()));
+                if(!original.matrix().allFinite() || position>1e-8 || angle>1e-8) {
+                    stats["source_pose_mismatch"]={{"control_one_based",i+1},{"position_error_m",position},{"orientation_error_rad",angle}};
+                    std::ostringstream message;message<<"Source Cartesian controls and solved joints disagree at control "<<i+1
+                        <<" (position error "<<position*1000<<" mm, orientation error "<<angle*180/std::acos(-1.)
+                        <<" deg). Verify the selected robot/TCP and re-solve the source trajectory.";
+                    throw std::runtime_error(message.str());
+                }
                 poses[i]=original;
             }
         }
@@ -440,6 +500,17 @@ SprayAxisContinuityResult ProjectSprayAxisContinuityService::repair(
         const auto reference=[&](double station) {
             const auto i=std::min(count-2,std::size_t(std::floor(std::max(0.,station))));
             return interpolate(poses[i],poses[i+1],station-i);
+        };
+        const auto contourAnchor=[&](double station) -> Eigen::Vector3d {
+            const auto i=std::min(count-2,std::size_t(std::floor(std::max(0.,station))));const double f=station-i;
+            return (1-f)*(poses[i].translation()+o.contourOffset*poses[i].linear()*o.sprayAxis)+
+                f*(poses[i+1].translation()+o.contourOffset*poses[i+1].linear()*o.sprayAxis);
+        };
+        const auto contourBound=[&](const Knot& a,const Knot& b) {
+            const auto pa=sampler->forward(a.q),pb=sampler->forward(b.q);
+            const double ea=(pa.translation()+o.contourOffset*pa.linear()*o.sprayAxis-contourAnchor(a.station)).norm();
+            const double eb=(pb.translation()+o.contourOffset*pb.linear()*o.sprayAxis-contourAnchor(b.station)).norm();
+            return std::max(ea,eb)+detail::offsetContourChordBound(pa.linear(),pb.linear(),o.sprayAxis,o.contourOffset)+1e-8;
         };
         detail::SpraySurfaceReference surface(scene->simulationRuntime(),o.workpieceId);
         if(!surface.triangleCount())throw std::runtime_error("No triangulated spray target in the selected scene.");
@@ -462,7 +533,11 @@ SprayAxisContinuityResult ProjectSprayAxisContinuityService::repair(
             if(!detail::constrainedSprayPose(original,o.sprayAxis,d,delta,shift,o,pose)) {
                 pose.translation().setConstant(std::numeric_limits<double>::quiet_NaN());return pose;
             }
-            if(std::isfinite(d)) {
+            if(contour) {
+                pose.translation()=contourAnchor(station)-o.contourOffset*pose.linear()*o.sprayAxis;
+                if((pose.translation()-original.translation()).norm()>positionBudget+1e-9)
+                    pose.translation().setConstant(std::numeric_limits<double>::quiet_NaN());
+            } else if(std::isfinite(d)) {
                 double first;
                 const double intended=fixedTcp?d:d+shift;
                 if(!surface.hit(pose.translation(),pose.linear()*o.sprayAxis,first) || std::abs(first-intended)>1e-7)
@@ -483,6 +558,9 @@ SprayAxisContinuityResult ProjectSprayAxisContinuityService::repair(
             // independent replay below retains one-quarter joint step and the
             // complete conservative continuous audit, feeding failures back.
             ++sampledQueries;if(stop()){rejection="cancelled";return false;}
+            if(contour && contourBound(a,b)>o.maximumContourError) {
+                witness=.5;rejection="Fixed-offset MoveL contour deviation bound exceeded";return false;
+            }
             // Reject the interior first, and retain its actual Cartesian station.
             for(double u:{.5,.25,.75,.125,.375,.625,.875}) {
                 std::vector<double> q;std::string e;
@@ -512,7 +590,7 @@ SprayAxisContinuityResult ProjectSprayAxisContinuityService::repair(
             // Transfer source repairs may use a full 3D translation. Carry its
             // local endpoint offsets into support searches so those repaired
             // endpoints can be connected, while spraying knots keep their hit.
-            if(!fixedTcp && !std::isfinite(originalDistance(station))) {
+            if(!contour && !fixedTcp && !std::isfinite(originalDistance(station))) {
                 pose.translation()+=(1-f)*controlOffsets[i]+f*controlOffsets[i+1];
                 if((pose.translation()-reference(station).translation()).norm()>o.maximumTcpAdjustment+1e-9)return false;
             }
@@ -560,7 +638,7 @@ SprayAxisContinuityResult ProjectSprayAxisContinuityService::repair(
                 }
             }
             for(double shift:sourceShifts) {
-                if(!flexibleDistance && std::isfinite(originalDistance(double(i))) && shift!=0.)continue;
+                if(!flexibleDistance && (contour || std::isfinite(originalDistance(double(i)))) && shift!=0.)continue;
                 if(fixed)break;
                 for(const auto& angles:proposals) {
                     Knot trial;if(!knotAt(double(i),angles,shift,trial))continue;
@@ -577,7 +655,7 @@ SprayAxisContinuityResult ProjectSprayAxisContinuityService::repair(
                 // translation ball instead of only the original spray axis.
                 std::mt19937 generator(1701u+unsigned(i));
                 std::uniform_real_distribution<double> unit(0.,1.);
-                const bool spraying=std::isfinite(originalDistance(double(i)));
+                const bool spraying=contour || std::isfinite(originalDistance(double(i)));
                 std::size_t poseRejected=0,ikRejected=0,collisionRejected=0;
                 for(int attempt=0;attempt<(fixedTcp && spraying?0:16384) && !fixed;++attempt) {
                     if(stop())throw std::runtime_error("Cancelled.");
@@ -684,7 +762,7 @@ SprayAxisContinuityResult ProjectSprayAxisContinuityService::repair(
             const double oldCost=deviationCost(node);
             for(double alpha:{1.,.5,.25,.125}) {
                 const Eigen::Vector3d angles=(1-alpha)*previousAngle+alpha*desiredAngle;
-                const bool transfer=!std::isfinite(originalDistance(double(node)));
+                const bool transfer=!contour && !std::isfinite(originalDistance(double(node)));
                 controlOffsets[node]=!fixedTcp && transfer?(1-alpha)*previousOffset+alpha*desiredOffset:previousOffset;
                 Knot candidate;
                 if(!knotAt(double(node),angles,0.,candidate)){controlOffsets[node]=previousOffset;continue;}
@@ -706,7 +784,7 @@ SprayAxisContinuityResult ProjectSprayAxisContinuityService::repair(
             located=queries.motions(sourceJoints,sampleOptions,false,[&](auto done,auto total){progress("MoveL connections "+std::to_string(done)+" / "+std::to_string(total));});
         }
         std::vector<std::vector<Knot>> edges(count-1);std::vector<std::size_t> failed;
-        for(std::size_t i=0;i+1<count;++i){edges[i]={controls[i],controls[i+1]};if(!located[i].valid)failed.push_back(i);}
+        for(std::size_t i=0;i+1<count;++i){edges[i]={controls[i],controls[i+1]};if(!located[i].valid || (contour && contourBound(controls[i],controls[i+1])>o.maximumContourError))failed.push_back(i);}
         stats["source_failed_edges"]=failed;progress("Source rejected MoveL intervals: "+std::to_string(failed.size()));
         Json repairs=Json::array();
         const auto pathValid=[&](const std::vector<Knot>& path,double step) {
@@ -727,6 +805,27 @@ SprayAxisContinuityResult ProjectSprayAxisContinuityService::repair(
         const auto repairEdge=[&](std::size_t edge) {
             const Knot first=controls[edge],last=controls[edge+1];
             if(!certifyCandidates && connection(first,last,o.validationJointStep)){edges[edge]={first,last};return true;}
+            // Project a slerped posture back onto the reference offset contour.
+            // Recursion exports only necessary geometric/collision supports.
+            if(contour) {
+                std::function<bool(const Knot&,const Knot&,int,std::vector<Knot>&)> project;
+                project=[&](const Knot& a,const Knot& b,int depth,std::vector<Knot>& result) {
+                    if(stop())return false;
+                    if(connection(a,b,o.validationJointStep)){result.push_back(b);return true;}
+                    if(depth>=10)return false;
+                    const double station=.5*(a.station+b.station);
+                    const auto pa=sampler->forward(a.q),pb=sampler->forward(b.q);
+                    const auto rotation=Eigen::Quaterniond(pa.linear()).slerp(.5,Eigen::Quaterniond(pb.linear())).toRotationMatrix();
+                    const auto angles=detail::sprayPoseAngles(reference(station).linear().transpose()*rotation,o.sprayAxis);
+                    Knot middle;if(!knotAt(station,angles,0.,middle))return false;
+                    return project(a,middle,depth+1,result) && project(middle,b,depth+1,result);
+                };
+                std::vector<Knot> trial{first};
+                if(project(first,last,0,trial)) {
+                    edges[edge]=trial;repairs.push_back({{"source_edge",edge},{"supports",trial.size()-2},{"contour_projected",true}});
+                    progress("Repaired offset contour interval "+std::to_string(edge)+" with "+std::to_string(trial.size()-2)+" supports");return true;
+                }
+            }
             const double initialWitness=witness;
             std::vector<double> locations;
             for(double f:{std::clamp(initialWitness,.05,.95),.5,.25,.75,.125,.875,.0625,.9375})
@@ -748,7 +847,7 @@ SprayAxisContinuityResult ProjectSprayAxisContinuityService::repair(
                 if(stop())return false;
                 std::size_t safeCandidates=0,leftCandidates=0;
                 std::vector<double> shifts{0.};
-                for(double shift:{.002,.005,.01,.02,.03,.05,.075,.1,.15,.2,.3,.5})if(!fixedTcp && shift<=o.maximumTcpAdjustment+1e-12){shifts.push_back(shift);shifts.push_back(-shift);}
+                for(double shift:{.002,.005,.01,.02,.03,.05,.075,.1,.15,.2,.3,.5})if(!contour && !fixedTcp && shift<=o.maximumTcpAdjustment+1e-12){shifts.push_back(shift);shifts.push_back(-shift);}
                 for(double shift:shifts)for(const auto& angles:proposals) {
                     Knot middle;if(!knotAt(edge+f,angles,shift,middle))continue;
                     ++safeCandidates;if(!connection(first,middle,.01))continue;
@@ -784,7 +883,7 @@ SprayAxisContinuityResult ProjectSprayAxisContinuityService::repair(
             }
             struct Beam {std::vector<Knot> path;double cost=0;};
             std::vector<double> shifts{0.};
-            for(double shift:{.002,.005,.01,.02,.03,.05,.075,.1,.15,.2,.3,.5})if(!fixedTcp && shift<=o.maximumTcpAdjustment+1e-12) {
+            for(double shift:{.002,.005,.01,.02,.03,.05,.075,.1,.15,.2,.3,.5})if(!contour && !fixedTcp && shift<=o.maximumTcpAdjustment+1e-12) {
                 shifts.push_back(shift);shifts.push_back(-shift);
             }
             for(int layers:{3,7,15}) {
@@ -792,7 +891,14 @@ SprayAxisContinuityResult ProjectSprayAxisContinuityService::repair(
                 for(int layer=1;layer<=layers && !beam.empty();++layer) {
                     const double f=double(layer)/(layers+1);std::vector<Beam> nextBeam;
                     struct Candidate {Knot knot;double cost;};std::vector<Candidate> candidates;
-                    for(double shift:shifts)for(const auto& angles:proposals) {
+                    auto layerProposals=proposals;
+                    if(contour) {
+                        const auto pa=sampler->forward(first.q),pb=sampler->forward(last.q);
+                        const auto rotation=Eigen::Quaterniond(pa.linear()).slerp(f,Eigen::Quaterniond(pb.linear())).toRotationMatrix();
+                        layerProposals.insert(layerProposals.begin(),detail::sprayPoseAngles(reference(edge+f).linear().transpose()*rotation,o.sprayAxis));
+                        layerProposals.insert(layerProposals.begin(),(1-f)*controlAngles[edge]+f*controlAngles[edge+1]);
+                    }
+                    for(double shift:shifts)for(const auto& angles:layerProposals) {
                         if(stop())return false;Knot candidate;if(!knotAt(edge+f,angles,shift,candidate))continue;
                         const double cost=angles.head<2>().squaredNorm()+.1*angles.z()*angles.z()+400*shift*shift;
                         candidates.push_back({std::move(candidate),cost});
@@ -851,7 +957,10 @@ SprayAxisContinuityResult ProjectSprayAxisContinuityService::repair(
         std::set<EdgeKey> independentSamples,continuousCertificates;
         Json feedback=Json::array();
         for(;;) {
-            collect();progress("Independent MoveL replay of "+std::to_string(path.size())+" output controls");
+            collect();
+            if(contour)for(std::size_t i=1;i<path.size();++i)
+                if(contourBound(path[i-1],path[i])>o.maximumContourError)throw std::runtime_error("Output MoveL offset-contour bound failed.");
+            progress("Independent MoveL replay of "+std::to_string(path.size())+" output controls");
             std::size_t failedIndex=path.size();double failedParameter=.5;std::string finalError;
             {
                 auto independent=ProjectPlanningSceneBuilder::build(document,base,request,&error);if(!independent)throw std::runtime_error(error);
@@ -922,6 +1031,8 @@ SprayAxisContinuityResult ProjectSprayAxisContinuityService::repair(
         out.plan=source;out.plan.id=input.id+"_spray_axis_continuous";out.plan.name="Surface-preserving sparse MoveL";
         out.plan.trajectory.interpolation=robottrajectory::TrajectoryInterpolation::Linear;
         out.plan.trajectory.points.clear();out.plan.cartesianControlPoints.points.clear();
+        double maxContourKnot=0,maxContourContinuous=0;
+        if(contour)for(std::size_t i=1;i<path.size();++i)maxContourContinuous=std::max(maxContourContinuous,contourBound(path[i-1],path[i]));
         double maxPosition=0,maxAxis=0,maxHitError=0,maxOrientation=0,maxDistanceError=0;std::size_t surfaceKnots=0,sprayingKnots=0;
         Json sprayEnabled=Json::array(),stations=Json::array();
         Json process=Json::parse(source.processMetadata,nullptr,false);
@@ -945,11 +1056,15 @@ SprayAxisContinuityResult ProjectSprayAxisContinuityService::repair(
             maxPosition=std::max(maxPosition,(tcpPoint.tcpPose.translation()-r.translation()).norm());
             maxAxis=std::max(maxAxis,((tcpPoint.tcpPose.linear()-r.linear())*o.sprayAxis).norm());
             const double distance=originalDistance(knot.station);double outputDistance=distance;
-            if(!std::isfinite(distance) && !o.allowNonSprayingTransitions)throw std::runtime_error("Source ray misses the spray surface.");
+            if(contour)maxContourKnot=std::max(maxContourKnot,(tcpPoint.tcpPose.translation()+o.contourOffset*tcpPoint.tcpPose.linear()*o.sprayAxis-contourAnchor(knot.station)).norm());
+            if(!contour && !std::isfinite(distance) && !o.allowNonSprayingTransitions)throw std::runtime_error("Source ray misses the spray surface.");
             const auto rowIndex=f>=1-1e-12?i+1:i;
-            const bool spraying=std::isfinite(distance) && (!hasProcess || process["points"][rowIndex].value("spray",true));
+            const Eigen::Vector3d measurementAxis=contour && o.contourOffset<0?-o.sprayAxis:o.sprayAxis;
+            double measured=0;const bool measuredHit=contour && surface.hit(tcpPoint.tcpPose.translation(),tcpPoint.tcpPose.linear()*measurementAxis,measured);
+            if(contour)outputDistance=measuredHit?measured:std::numeric_limits<double>::quiet_NaN();
+            const bool spraying=(contour?measuredHit:std::isfinite(distance)) && (!hasProcess || process["points"][rowIndex].value("spray",true));
             sprayEnabled.push_back(spraying);stations.push_back(knot.station);if(spraying)++sprayingKnots;
-            if(std::isfinite(distance)) {
+            if(!contour && std::isfinite(distance)) {
                 double hitDistance;if(!surface.hit(tcpPoint.tcpPose.translation(),tcpPoint.tcpPose.linear()*o.sprayAxis,hitDistance))throw std::runtime_error("Output spray ray lost its original surface hit.");
                 outputDistance=hitDistance;maxDistanceError=std::max(maxDistanceError,std::abs(hitDistance-distance));
                 maxHitError=std::max(maxHitError,(tcpPoint.tcpPose.translation()+hitDistance*tcpPoint.tcpPose.linear()*o.sprayAxis-
@@ -960,7 +1075,7 @@ SprayAxisContinuityResult ProjectSprayAxisContinuityService::repair(
                 Json matrix=Json::array();for(int a=0;a<4;++a)for(int b=0;b<4;++b)matrix.push_back(tcpPoint.tcpPose.matrix()(a,b));row["pose"]=matrix;
                 if(std::isfinite(outputDistance))row["distance"]=outputDistance;else row.erase("distance");
                 processPoints.push_back(row);
-                if(!std::isfinite(distance))processPoints.back()["spray"]=false;
+                if(!std::isfinite(outputDistance))processPoints.back()["spray"]=false;
             }
         }
         stats["output_points"]=path.size();stats["certified_moveL_segments"]=certifiedChordCount;stats["search_chord_queries"]=chordQueries;
@@ -970,8 +1085,12 @@ SprayAxisContinuityResult ProjectSprayAxisContinuityService::repair(
         stats["clearance_m"]=o.clearance;stats["surface_knots"]=surfaceKnots;stats["maximum_surface_hit_error_m"]=maxHitError;
         stats["maximum_knot_orientation_change_rad"]=maxOrientation;
         stats["maximum_spray_distance_error_m"]=maxDistanceError;
-        if(!flexibleDistance && maxDistanceError>1e-8)throw std::runtime_error("Original spray distance invariant failed.");
-        stats["surface_constraint_scope"]="first surface hit at every output knot; interpolated hit is not certified identical";
+        if(!contour && !flexibleDistance && maxDistanceError>1e-8)throw std::runtime_error("Original spray distance invariant failed.");
+        stats["maximum_contour_knot_error_m"]=maxContourKnot;
+        stats["continuous_contour_error_bound_m"]=maxContourContinuous;
+        if(contour && (maxContourKnot>1e-8 || maxContourContinuous>o.maximumContourError))throw std::runtime_error("Fixed-offset contour invariant failed.");
+        stats["surface_constraint_scope"]=contour?"signed offset anchors at all controls; MoveL offset-contour deviation bounded; true mesh hits measured separately":
+            "first surface hit at every output knot; interpolated hit is not certified identical";
         stats["execution_motion"]="cartesian_linear";
         stats["non_spraying_knots"]=path.size()-sprayingKnots;
         stats["roll_radians"]=Json::array();stats["tilt_radians"]=Json::array();
@@ -982,11 +1101,12 @@ SprayAxisContinuityResult ProjectSprayAxisContinuityService::repair(
         metadata.erase("ik_solver");metadata.erase("points");
         metadata["motion"]="cartesian_linear";metadata["joint_convention"]="runtime";
         metadata["spray_enabled"]=std::move(sprayEnabled);metadata["source_stations"]=std::move(stations);
-        metadata["spray_axis"]={o.sprayAxis.x(),o.sprayAxis.y(),o.sprayAxis.z()};
+        const Eigen::Vector3d executionAxis=contour && o.contourOffset<0?-o.sprayAxis:o.sprayAxis;
+        metadata["spray_axis"]={executionAxis.x(),executionAxis.y(),executionAxis.z()};
         stats["success"]=true;
         stats["seconds"]=std::chrono::duration<double>(std::chrono::steady_clock::now()-began).count();
         metadata["spray_axis_continuity"]=stats;
-        out.plan.optimizationMetadata=metadata.dump();out.success=true;out.message="Sparse MoveL trajectory passed independent replay and conservative continuous collision audit; surface hits preserved at output controls.";
+        out.plan.optimizationMetadata=metadata.dump();out.success=true;out.message=contour?"Sparse MoveL passed independent replay, conservative continuous collision audit and fixed-offset contour bound.":"Sparse MoveL trajectory passed independent replay and conservative continuous collision audit; surface hits preserved at output controls.";
     } catch(const std::exception& e) {out.plan={};out.message=e.what();stats["error"]=out.message;}
     stats["seconds"]=std::chrono::duration<double>(std::chrono::steady_clock::now()-began).count();out.statistics=stats.dump(2);return out;
 }

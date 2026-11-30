@@ -45,6 +45,27 @@ bool contains(const std::vector<Triangle>& triangles,const V3& p){
     for(const auto& t:triangles){const V3 e=t[1]-t[0],f=t[2]-t[0],h=ray.cross(f);double det=e.dot(h);if(std::abs(det)<1e-12)continue;V3 s=p-t[0];double u=s.dot(h)/det;if(u<0||u>1)continue;V3 q=s.cross(e);double v=ray.dot(q)/det;if(v<0||u+v>1)continue;double d=f.dot(q)/det;if(d>1e-9)hits.push_back(d);}
     std::sort(hits.begin(),hits.end());hits.erase(std::unique(hits.begin(),hits.end(),[](double a,double b){return std::abs(a-b)<1e-8;}),hits.end());return hits.size()%2;
 }
+bool indexedIntersection(const ModelTrajPlan::VirtualBaffle& b,const detail::BaffleRimIndex& rim,
+    const Triangle& triangle,double clearance) {
+    if(!b.enabled)return false;
+    if(!std::isfinite(clearance)||clearance<0)return true;
+    for(const auto& p:triangle)if(!p.allFinite())return true;
+    std::vector<V3> polygon(triangle.begin(),triangle.end());
+    for(double sign:{1.,-1.}) {
+        std::vector<V3> next;if(polygon.empty())return false;
+        V3 previous=polygon.back();double dp=sign*b.normal.dot(previous-b.center)-(b.thickness*.5+clearance);
+        for(const auto& p:polygon) {
+            const double d=sign*b.normal.dot(p-b.center)-(b.thickness*.5+clearance);
+            if((d<=0)!=(dp<=0))next.push_back(previous+dp/(dp-d)*(p-previous));
+            if(d<=0)next.push_back(p);previous=p;dp=d;
+        }
+        polygon=std::move(next);
+    }
+    if(polygon.empty())return false;
+    std::vector<Eigen::Vector2d> uv;uv.reserve(polygon.size());
+    for(const auto& p:polygon){const V3 d=p-b.center;uv.emplace_back(d.dot(b.axisX),d.dot(b.axisY));}
+    return rim.intersectsPolygon(uv,clearance);
+}
 }
 void VirtualBaffleEnvironment::build(const simulation_runtime::ProjectSimulationRuntime& runtime){
     gpu_.reset();gpuBodyOffsets_.clear();gpuEdgeOffsets_.clear();gpuFallbackBatches_=0;cpuSearchQueries_=0;
@@ -152,7 +173,7 @@ bool VirtualBaffleEnvironment::validStateImpl(const simulation_runtime::ProjectS
     double clearance,std::string& reason,const std::string& movingRobot,double jointRadius)const {
     if(!std::isfinite(clearance) || clearance<0){reason="invalid virtual-baffle clearance";return false;}
     if(!error_.empty()){reason="virtual_baffle_unavailable: "+error_;return false;}
-    for(const auto& b:baffles_){if(!b.geometry.enabled)continue;const auto* object=runtime.object(b.objectId);if(!object){reason="virtual_baffle_workpiece_missing";return false;}
+    for(std::size_t baffleIndex=0;baffleIndex<baffles_.size();++baffleIndex){const auto& b=baffles_[baffleIndex];if(!b.geometry.enabled)continue;const auto* object=runtime.object(b.objectId);if(!object){reason="virtual_baffle_workpiece_missing";return false;}
         const auto fromWorld=object->transform.inverse();
         for(const auto& body:bodies_){Eigen::Isometry3d world;
             if(body.attachmentId.empty()){const auto* robot=runtime.robot(body.robotId);if(!robot||!robot->instance){reason="baffle robot missing";return false;}world=robot->instance->getLinkTransform(body.link)*body.local;}
@@ -181,7 +202,7 @@ bool VirtualBaffleEnvironment::validStateImpl(const simulation_runtime::ProjectS
                     for(const auto& p:triangle){const double z=normalLocal.dot(p)+offset;low=std::min(low,z);high=std::max(high,z);}
                     if(low>half+1e-12 || high<-half-1e-12)continue;
                     Triangle transformed;for(int j=0;j<3;++j)transformed[j]=tf*triangle[j];
-                    if(b.geometry.intersectsTriangle(transformed,margin)){hit=true;break;}
+                    if(indexedIntersection(b.geometry,*searchIndices_[baffleIndex],transformed,margin)){hit=true;break;}
                 }
             }
             if(!hit) {

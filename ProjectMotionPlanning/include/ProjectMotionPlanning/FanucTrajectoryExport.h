@@ -13,6 +13,9 @@ namespace motion_planning
         // Independent actual-model snapshot, runtime joint radians -> world TCP meters.
         std::function<Eigen::Isometry3d(const std::vector<double>&)> worldTcpForwardKinematics;
         bool mapIrb4600StoredJointSigns = false;
+        // Empty keeps the standard export template.
+        std::vector<int> pointCnt;
+        bool preserveCartesianSpeed = false;
     };
 
     struct FanucTrajectoryExportResult

@@ -27,6 +27,13 @@ class MeshSeparation {
         return index;
     }
 public:
+    struct Workspace {
+        struct Box {Eigen::Vector3d lo,hi;};
+        std::vector<Box> boxes;
+        std::vector<std::size_t> generations;
+        std::vector<std::pair<int,int>> pending;
+        std::size_t generation=0;
+    };
     explicit MeshSeparation(const collision::CollisionGeometry& geometry) {
         const auto& shape=geometry.shape();
         if(shape.type!=collision::CollisionShapeType::TriangleMesh || shape.vertices.empty())return;
@@ -45,15 +52,19 @@ public:
     }
     bool valid() const {return !m_nodes.empty();}
     bool separated(const MeshSeparation& other,const Eigen::Isometry3d& firstFromSecond,double distance) const {
+        Workspace workspace;return separated(other,firstFromSecond,distance,workspace);
+    }
+    bool separated(const MeshSeparation& other,const Eigen::Isometry3d& firstFromSecond,double distance,Workspace& workspace) const {
         if(!valid() || !other.valid())return false;
         distance+=m_margin+other.m_margin+1e-8;
-        struct Box {Eigen::Vector3d lo,hi;};
-        std::vector<Box> boxes(other.m_nodes.size());std::vector<bool> ready(other.m_nodes.size(),false);
+        if(workspace.boxes.size()<other.m_nodes.size()){workspace.boxes.resize(other.m_nodes.size());workspace.generations.resize(other.m_nodes.size(),0);}
+        if(++workspace.generation==0){std::fill(workspace.generations.begin(),workspace.generations.end(),0);++workspace.generation;}
+        auto& boxes=workspace.boxes;
         const Eigen::Matrix3d absolute=firstFromSecond.linear().cwiseAbs();
-        const auto boxAt=[&](int i)->const Box& {
-            if(!ready[i]) {
+        const auto boxAt=[&](int i)->const Workspace::Box& {
+            if(workspace.generations[i]!=workspace.generation) {
                 const auto& n=other.m_nodes[i];const Eigen::Vector3d center=firstFromSecond*(.5*(n.lo+n.hi));
-                const Eigen::Vector3d extent=absolute*(.5*(n.hi-n.lo));boxes[i]={center-extent,center+extent};ready[i]=true;
+                const Eigen::Vector3d extent=absolute*(.5*(n.hi-n.lo));boxes[i]={center-extent,center+extent};workspace.generations[i]=workspace.generation;
             }
             return boxes[i];
         };
@@ -73,7 +84,7 @@ public:
             }
             return false;
         };
-        std::vector<std::pair<int,int>> pending{{0,0}};std::size_t visits=0;
+        auto& pending=workspace.pending;pending.clear();pending.emplace_back(0,0);std::size_t visits=0;
         while(!pending.empty()) {
             if(++visits>1000000)return false;
             const auto pair=pending.back();pending.pop_back();const auto& a=m_nodes[pair.first];const auto& b=other.m_nodes[pair.second];const auto& box=boxAt(pair.second);

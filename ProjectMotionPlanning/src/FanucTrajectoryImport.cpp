@@ -50,6 +50,7 @@ TrajectoryImportResult importFanucLs(const std::filesystem::path& path, const Tr
             if(!positions.emplace(id,p).second) throw std::runtime_error("Duplicate LS position P["+std::to_string(id)+"].");
         }
         const std::regex motion(R"(^L\s+P\[\s*(\d+)(?::[^\]]*)?\s*\]\s+([0-9]+(?:\.[0-9]*)?)\s*mm/sec\s+(FINE|CNT\d+)\s*$)",std::regex::icase);
+        const std::regex entry(R"(^J\s+P\[\s*(\d+)(?::[^\]]*)?\s*\]\s+([0-9]+(?:\.[0-9]*)?)\s*%\s+(FINE|CNT\d+)\s*$)", std::regex::icase);
         const std::regex frame(R"(^(UFRAME_NUM|UTOOL_NUM)\s*=\s*(\d+)\s*$)");
         int activeUf=-1,activeUt=-1,referenceUf=-1,referenceUt=-1;
         nlohmann::json moves=nlohmann::json::array();
@@ -66,7 +67,10 @@ TrajectoryImportResult importFanucLs(const std::filesystem::path& path, const Tr
             if(std::regex_match(command,match,frame)) {
                 (match[1]=="UFRAME_NUM"?activeUf:activeUt)=std::stoi(match[2]); continue;
             }
-            if(!std::regex_match(command,match,motion))
+            const bool linear = std::regex_match(command, match, motion);
+            const bool entryMove = !linear && options.allowFanucCartesianEntry && moves.empty() &&
+                std::regex_match(command, match, entry);
+            if(!linear && !entryMove)
                 throw std::runtime_error("Unsupported LS instruction at line "+lineNumber+": "+command+". Import requires straight L/P Cartesian moves.");
             const int id=std::stoi(match[1]); const auto found=positions.find(id);
             if(found==positions.end()) throw std::runtime_error("Undefined LS position P["+std::to_string(id)+"].");
@@ -76,8 +80,10 @@ TrajectoryImportResult importFanucLs(const std::filesystem::path& path, const Tr
             if(referenceUf<0) {referenceUf=p.uf;referenceUt=p.ut;}
             if(referenceUf!=p.uf || referenceUt!=p.ut)
                 throw std::runtime_error("Mixed UF/UT requires explicit coordinate conversion before importing.");
-            const double speed=std::stod(match[2])*.001;
-            if(!std::isfinite(speed) || speed<=0) throw std::runtime_error("LS speed must be positive.");
+            const double commandSpeed = std::stod(match[2]);
+            if(!std::isfinite(commandSpeed) || commandSpeed <= 0 || (entryMove && commandSpeed > 100.0))
+                throw std::runtime_error("Invalid FANUC motion speed.");
+            const double speed = entryMove ? 0.0 : commandSpeed * .001;
             robottrajectory::TimedCartesianPoint point; point.tcpPose=p.pose; point.linearSpeed=speed;
             const auto& points=result.plan.cartesianControlPoints.points;
             if(!points.empty()) {
@@ -86,7 +92,8 @@ TrajectoryImportResult importFanucLs(const std::filesystem::path& path, const Tr
             } else point.time=0.;
             result.plan.cartesianControlPoints.points.push_back(point);
             moves.push_back({{"point",id},{"line",std::stoi(lineNumber)},{"uf",p.uf},{"ut",p.ut},
-                {"config",p.config},{"speed_mm_s",speed*1000.},{"termination",match[3].str()}});
+                {"config",p.config},{"speed_mm_s",speed*1000.},{"termination",match[3].str()},{"motion",entryMove ? "J" : "L"}});
+            if(entryMove) moves.back()["speed_percent"] = commandSpeed;
         }
         if(moves.empty()) throw std::runtime_error("No Cartesian L moves found in FANUC LS.");
         result.plan.robotId=options.robotId; result.plan.jointNames=options.jointNames;

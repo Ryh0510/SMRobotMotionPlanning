@@ -147,6 +147,11 @@ if(BuildTests)
     set_target_properties(ProjectMotionPlanning-FanucExportTests PROPERTIES FOLDER "Regression/SMRobotMotionPlanning")
     copy_runtime_dlls(ProjectMotionPlanning-FanucExportTests)
     add_test(NAME ProjectMotionPlanningFanucExport COMMAND $<TARGET_FILE:ProjectMotionPlanning-FanucExportTests>)
+    add_test(NAME ProjectMotionPlanningCoordinatedPanda
+        COMMAND $<TARGET_FILE:ProjectMotionPlanning-FanucExportTests>
+            "${PROJECT_SOURCE_DIR}/data/robot/franka_panda_turntable/panda_with_turntable_stl.urdf")
+    set_tests_properties(ProjectMotionPlanningCoordinatedPanda PROPERTIES
+        WORKING_DIRECTORY $<TARGET_FILE_DIR:ProjectMotionPlanning-FanucExportTests>)
     set_tests_properties(ProjectMotionPlanningFanucExport PROPERTIES
         LABELS "SMRobotMotionPlanning;ProjectMotionPlanning;Regression"
         WORKING_DIRECTORY $<TARGET_FILE_DIR:ProjectMotionPlanning-FanucExportTests>)

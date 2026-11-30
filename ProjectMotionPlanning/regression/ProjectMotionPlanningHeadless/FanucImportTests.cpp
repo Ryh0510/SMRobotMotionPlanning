@@ -39,6 +39,53 @@ int main(int argc,char** argv) {
         write(mn,positions+positions);require(!ProjectTrajectoryImporter::importFile(path,options).success,"Duplicate positions rejected");
         write("1: L P[1] 500mm/sec FINE ;\n2: L P[1] 500mm/sec FINE ;",positions);
         result=ProjectTrajectoryImporter::importFile(path,options);require(result.success && result.plan.cartesianControlPoints.points[1].time==options.defaultTimeStep,"Stationary move retains valid timestamp");
+        write("1: J P[1] 10% FINE ;\n2: L P[2] 250mm/sec CNT60 ;", positions);
+        require(!ProjectTrajectoryImporter::importFile(path, options).success, "Legacy linear-only import policy changed");
+        options.allowFanucCartesianEntry = true;
+        const auto entry = ProjectTrajectoryImporter::importFile(path, options);
+        require(entry.success && entry.plan.cartesianControlPoints.points.size() == 2, "FANUC Cartesian entry was rejected");
+        const auto entryMetadata = nlohmann::json::parse(entry.plan.optimizationMetadata);
+        require(entryMetadata["fanuc_ls"]["moves"][0]["speed_percent"] == 10, "Entry speed percentage was lost");
+        nlohmann::json archivePoints = nlohmann::json::array();
+        nlohmann::json archiveLayers = nlohmann::json::array();
+        for(int i = 0; i < 2; ++i) {
+            const nlohmann::json point{{"position_m", {0.1 * i, 0., 0.}},
+                {"quaternion_xyzw", {0., 0., 0., 1.}}, {"time_s", 0.5 * i},
+                {"robot_solution", {{"q_rad", {1., 2., 3.}}}}};
+            archivePoints.push_back(point);
+            archiveLayers.push_back({{"point_index", i}, {"poses", nlohmann::json::array(
+                {{{"original", true}, {"point", point}, {"configurations", nlohmann::json::array()}}})}});
+        }
+        nlohmann::json archive{{"candidate_format", "rws.free.oringe"}, {"candidate_format_version", 1},
+            {"frame", "user"}, {"qualified", true}, {"points", archivePoints},
+            {"joint_points", nlohmann::json::array({{{"q_rad", {1., 2., 3.}}}})}, {"candidate_layers", archiveLayers}};
+        const auto candidatePath = path.parent_path() / "rs2026_candidate_import_regression.oringe.txt";
+        const auto checkArchive = [&](const auto& payload) {
+            { std::ofstream file(candidatePath); file << payload; }
+            const auto imported = ProjectTrajectoryImporter::importFile(candidatePath, options);
+            std::filesystem::remove(candidatePath);
+            return imported;
+        };
+        require(!checkArchive(archive).success, "Candidate user frame must resolve");
+        options.resolveCandidateFrame = [](const std::string& frame, const std::string&)
+            -> std::optional<Eigen::Isometry3d> {
+            if(frame != "user") return std::nullopt;
+            Eigen::Isometry3d world = Eigen::Isometry3d::Identity();
+            world.translation().y() = 0.3;
+            return world;
+        };
+        const auto candidate = checkArchive(archive);
+        require(candidate.success && candidate.dataKind == TrajectoryImportDataKind::CandidateArchive &&
+            candidate.plan.trajectory.empty(), "Candidate archive must import as unverified Cartesian data");
+        const auto& importedPoints = candidate.plan.cartesianControlPoints.points;
+        require(importedPoints.size() == 2 && importedPoints.back().time == 0.5 &&
+            importedPoints.back().tcpPose.translation().isApprox(Eigen::Vector3d(0.1, 0.3, 0.0)),
+            "Candidate poses must resolve to world coordinates");
+        const auto retained = nlohmann::json::parse(candidate.plan.optimizationMetadata).at("candidate_archive");
+        require(retained.at("poses").size() == 2 && retained.at("status") == "imported_unverified" &&
+            !retained.at("poses").at(0).at(0).contains("robot_solution"), "Archived solutions must be discarded");
+        archive["points"][1]["quaternion_xyzw"] = {0., 0., 0., 2.};
+        require(!checkArchive(archive).success, "Non-unit candidate rotation must be rejected");
         if(argc>1) {
             result=ProjectTrajectoryImporter::importFile(std::filesystem::u8path(argv[1]),options);require(result.success,result.message());
             const auto& all=result.plan.cartesianControlPoints.points;require(all.size()==2480,"AZ500 full point count");

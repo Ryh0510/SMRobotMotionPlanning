@@ -10,11 +10,36 @@
 #include <chrono>
 #include <iomanip>
 #include <limits>
+#include "../../src/BaffleRimIndex.h"
 
 namespace {
 using V3=Eigen::Vector3d;
 using ModelTrajPlan::VirtualBaffle;
 void require(bool ok,const char* message){if(!ok)throw std::runtime_error(message);}
+void indexedPolygonRegression(){
+    VirtualBaffle b;b.enabled=true;b.center=V3::Zero();b.normal=V3::UnitZ();
+    b.axisX=V3::UnitX();b.axisY=V3::UnitY();b.thickness=.001;
+    std::vector<Eigen::Vector2d> outer;
+    for(int i=0;i<384;++i){const double angle=i*2*std::acos(-1.)/384;
+        const double radius=.15+.03*std::cos(5*angle);outer.emplace_back(radius*std::cos(angle),radius*std::sin(angle));}
+    b.contours={outer,{{-.02,-.02},{.02,-.02},{.02,.02},{-.02,.02}}};
+    motion_planning::detail::BaffleRimIndex::Rings rings;
+    for(const auto& ring:b.contours){rings.emplace_back();for(const auto& p:ring)rings.back().push_back({p.x(),p.y()});}
+    const motion_planning::detail::BaffleRimIndex index(rings);
+    std::mt19937 rng(271127);std::uniform_real_distribution<double> random(-.22,.22);
+    std::size_t checks=0;
+    for(int sample=0;sample<12000;++sample){std::vector<Eigen::Vector2d> polygon;
+        const Eigen::Vector2d center(random(rng),random(rng));
+        for(int k=0;k<3;++k)polygon.emplace_back(center+Eigen::Vector2d(random(rng)*.2,random(rng)*.2));
+        if(sample%5==0){polygon[0]=outer[sample%outer.size()];polygon[0].x()+=(sample%3-1)*1e-12;}
+        if(sample%7==0)polygon[2]=polygon[1];
+        VirtualBaffle::Triangle triangle;for(int k=0;k<3;++k)triangle[k]=V3(polygon[k].x(),polygon[k].y(),0);
+        for(double clearance:{0.,1e-9,.001,.01}){
+            require(index.intersectsPolygon(polygon,clearance)==b.intersectsTriangle(triangle,clearance),
+                "Indexed rim predicates differ from original triangle/aperture checks");++checks;}
+    }
+    std::cout<<checks<<" original/indexed concave rim, nested hole, boundary and degenerate polygon comparisons passed\n";
+}
 ModelTrajPlan::ModelData tube(const Eigen::Isometry3d& pose=Eigen::Isometry3d::Identity()){
     ModelTrajPlan::ModelData model;
     V3 p[8];
@@ -126,5 +151,6 @@ int main(){try{
     const double nan=std::numeric_limits<double>::quiet_NaN();
     require(aperture.intersectsTriangle({V3(nan,0,0),V3::Zero(),V3::UnitX()}),"invalid collision input stays rejected");
     environmentRegression();
+    indexedPolygonRegression();
     std::cout<<"Virtual baffle geometry and collision checks passed\n";return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

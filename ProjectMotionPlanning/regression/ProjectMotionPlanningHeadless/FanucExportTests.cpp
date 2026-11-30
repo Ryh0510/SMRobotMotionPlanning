@@ -1,6 +1,10 @@
 #include <ProjectMotionPlanning/FanucTrajectoryExport.h>
+#include <ProjectMotionPlanning/FanucProgramSampling.h>
+#include <ProjectMotionPlanning/CylinderRasterTemplate.h>
+#include <SimulationProject/ProjectDocument.h>
 
 #include <cmath>
+#include <cstdlib>
 #include <iostream>
 #include <limits>
 #include <locale>
@@ -28,9 +32,75 @@ namespace
     struct CommaDecimal : std::numpunct<char> { char do_decimal_point() const override { return ','; } };
 }
 
-int main()
+int main(int argc, char** argv)
 {
     try {
+        if(argc == 2) {
+            using namespace motion_planning;
+            simulation_project::ProjectDocument document;
+            simulation_project::RobotDesc robot;
+            robot.id = "panda";
+            robot.sourceType = "urdf";
+            robot.sourcePath = argv[1];
+            robot.initialJoints = {{"panda_joint1", .1}, {"panda_joint2", -.45}, {"panda_joint3", .1},
+                {"panda_joint4", -1.6}, {"panda_joint5", .1}, {"panda_joint6", 1.35}, {"panda_joint7", .4},
+                {"turntable_joint", 0}};
+            document.robots.push_back(robot);
+            std::string message;
+            const auto model = ProjectCoordinatedKinematics::create(
+                document, std::filesystem::path(argv[1]).parent_path(), robot.id, "", "", message);
+            require(bool(model.forward), message);
+            require(model.armJointCount == 7 && model.jointNames.size() == 8 &&
+                model.jointNames.back() == "turntable_joint", "Panda and turntable axis order");
+            auto cylinder = makeCylinderRaster(model);
+            const auto& prescribed = cylinder.options.externalPositions;
+            require(cylinder.source.cartesianControlPoints.points.size() == prescribed.size() &&
+                std::abs(std::abs(prescribed.back()[0] - prescribed.front()[0]) - 2 * pi) < 1e-9,
+                "Raster must cover a full table revolution");
+
+            StoredMotionPlan source;
+            source.id = "reachable_panda";
+            source.robotId = robot.id;
+            CoordinatedIkOptions options;
+            options.externalPolicy = ExternalAxisPolicy::Prescribed;
+            for(int i = 0; i < 4; ++i) {
+                auto joints = model.seed;
+                joints[0] += .005 * i;
+                joints.back() -= .01 * i;
+                const auto frames = model.forward(joints);
+                robottrajectory::TimedCartesianPoint point;
+                point.time = i * .1;
+                point.tcpPose = frames.worldWorkpiece.inverse() * frames.worldTcp;
+                source.cartesianControlPoints.points.push_back(point);
+                options.externalPositions.push_back({joints.back()});
+            }
+            const auto result = CoordinatedTrajectoryInverseKinematics::solve(source, model, options);
+            require(result.success, result.message);
+            require(result.plan.trajectory.points.size() >= 4 &&
+                std::abs(result.plan.trajectory.points.back().q.back() + .03) < 1e-8,
+                "Joint path did not retain the requested external-axis positions");
+            if(std::getenv("RS_REQUIRE_COORDINATED_GPU")) {
+                options.useGpu = true;
+                const auto accelerated = CoordinatedTrajectoryInverseKinematics::solve(source, model, options);
+                require(accelerated.success, accelerated.message);
+                require(accelerated.gpuBatches > 0, accelerated.diagnostics.empty() ?
+                    "No coordinated CUDA batch executed" : accelerated.diagnostics.front().message);
+                require(accelerated.plan.trajectory.points.back().q.size() == model.jointNames.size() &&
+                    std::abs(accelerated.plan.trajectory.points.back().q.back() + .03) < 1e-8,
+                    "Coordinated CUDA path lost the requested turntable motion");
+                std::cout << "Coordinated CUDA batches: " << accelerated.gpuBatches << '\n';
+            }
+            if(std::getenv("RS_TEST_FULL_CYLINDER")) {
+                cylinder.options.useGpu = true;
+                const auto raster = CoordinatedTrajectoryInverseKinematics::solve(cylinder.source, model, cylinder.options);
+                require(raster.success, raster.message);
+                require(std::abs(std::abs(raster.plan.trajectory.points.back().q.back() - model.seed.back()) - 2 * pi) < 1e-9,
+                    "The joint trajectory must preserve a full table revolution");
+                std::cout << raster.message << '\n';
+            }
+            std::cout << result.message << '\n';
+            return 0;
+        }
         motion_planning::StoredMotionPlan plan;
         plan.jointNames = {"J1", "J2", "J3", "J4", "J5", "J6"};
         for(int i = 0; i < 1007; ++i) {
@@ -94,6 +164,40 @@ int main()
         const auto direct = motion_planning::ProjectFanucTrajectoryExporter::generateCartesian(cartesian, options);
         require(direct.success && direct.program == result.program && evaluated == 1007,
             "Cartesian path shares CDF WPR/template/poles and never calls FK");
+        motion_planning::FanucTrajectoryExportOptions tuned;
+        auto shortPath = cartesian;
+        shortPath.cartesianControlPoints.points.resize(3);
+        shortPath.cartesianControlPoints.points[1].linearSpeed = 0.275;
+        tuned.pointCnt = {0, 72, 0};
+        tuned.preserveCartesianSpeed = true;
+        const auto tunedResult = motion_planning::ProjectFanucTrajectoryExporter::generateCartesian(shortPath, tuned);
+        require(tunedResult.success && tunedResult.program.find("275mm/sec CNT72") != std::string::npos &&
+            tunedResult.program.find("P[3] 400mm/sec CNT0") != std::string::npos,
+            "Customized CNT values and command speed were not retained.");
+        tuned.pointCnt[1] = 101;
+        require(!motion_planning::ProjectFanucTrajectoryExporter::generateCartesian(shortPath, tuned).success,
+            "Out-of-range CNT was accepted.");
+
+        const std::vector<Eigen::Vector3d> anchors{{0, 0, 0}, {.1, 0, 0}, {.1, .1, 0}, {.2, .1, 0}};
+        motion_planning::StoredMotionPlan corner;
+        for(const auto& anchor : anchors) {
+            robottrajectory::TimedCartesianPoint point;
+            point.tcpPose.translation() = anchor;
+            corner.cartesianControlPoints.points.push_back(point);
+        }
+        corner.optimizationMetadata = R"({"fanuc_ls":{"moves":[
+            {"speed_mm_s":500,"termination":"FINE"},{"speed_mm_s":500,"termination":"CNT100"},
+            {"speed_mm_s":500,"termination":"FINE"},{"speed_mm_s":500,"termination":"CNT100"}]}})";
+        const auto linear = motion_planning::sampleFanucProgram(corner, 30, false);
+        const auto blended = motion_planning::sampleFanucProgram(corner, 30, true);
+        const auto reaches = [](const auto& path, const auto& target) {
+            return std::any_of(path.points.begin(), path.points.end(),
+                [&](const auto& point) { return point.tcpPose.translation().isApprox(target, 1e-9); });
+        };
+        require(reaches(linear, anchors[1]) && !reaches(blended, anchors[1]), "CNT corner blend was not applied.");
+        require(reaches(blended, anchors[2]) && blended.points.back().tcpPose.translation().isApprox(anchors.back()),
+            "FINE or final pose changed during CNT sampling.");
+
         motion_planning::StoredMotionPlan crossing;
         for(int i=0;i<81;++i) {
             robottrajectory::TimedCartesianPoint point;point.time=i*.1;

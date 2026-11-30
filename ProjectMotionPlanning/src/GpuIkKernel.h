@@ -51,5 +51,37 @@ extern "C" __global__ void solveSerialIk(const double* model,const double* input
     }
     for(int k=0;k<6;++k)outputs[7*id+k]=q[k];outputs[7*id+6]=converged?1.:0.;
 }
+// Two independent chains share the same robot base and coordinate vector.
+extern "C" __global__ void coordinatedFk(const double* model, int split, int links,
+    int dofs, const double* coordinates, int count, double* output)
+{
+    const int row = blockIdx.x * blockDim.x + threadIdx.x;
+    if(row >= count) return;
+    for(int branch = 0; branch < 2; ++branch) {
+        double* pose = output + row * 24 + branch * 12;
+        for(int i = 0; i < 12; ++i) pose[i] = model[i];
+        const int end = branch ? links : split;
+        for(int i = branch ? split : 0; i < end; ++i) {
+            const double* joint = model + 12 + 29 * i;
+            product3(pose, joint, pose);
+            const int type = static_cast<int>(joint[27]);
+            if(type) {
+                const double q = coordinates[row * dofs + static_cast<int>(joint[28])];
+                const V3 axis = v3(joint + 24);
+                double motion[12];
+                if(type == 2) {
+                    identity3(motion);
+                    motion[3] = axis.x * q;
+                    motion[7] = axis.y * q;
+                    motion[11] = axis.z * q;
+                } else {
+                    revolute3(axis, {0., 0., 0.}, q, motion);
+                }
+                product3(pose, motion, pose);
+            }
+            product3(pose, joint + 12, pose);
+        }
+    }
+}
 )CUDA";
 }}

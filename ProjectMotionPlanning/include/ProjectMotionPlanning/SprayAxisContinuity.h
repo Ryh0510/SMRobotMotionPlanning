@@ -5,7 +5,8 @@ namespace motion_planning {
 enum class SprayPoseConstraint {
     FixedTcp,
     SurfacePivotFixedDistance,
-    SurfacePivotAdjustableDistance
+    SurfacePivotAdjustableDistance,
+    FixedOffsetContour
 };
 struct SprayAxisContinuityOptions {
     // Fixed TCP and first surface hit imply an unchanged spray direction.
@@ -14,6 +15,10 @@ struct SprayAxisContinuityOptions {
     SprayPoseConstraint poseConstraint = SprayPoseConstraint::SurfacePivotFixedDistance;
     std::vector<std::string> collisionDetectorIds;
     Eigen::Vector3d sprayAxis = Eigen::Vector3d::UnitZ();
+    // Signed distance along sprayAxis, identical to fixed-offset point export.
+    // Every source anchor is retained, including ray-missing transfer controls.
+    double contourOffset = -.1;
+    double maximumContourError = .001;
     double maximumRollRadians = 1.5707963267948966;
     double maximumTiltRadians = .5235987755982988;
     double maximumTcpAdjustment = .03;
