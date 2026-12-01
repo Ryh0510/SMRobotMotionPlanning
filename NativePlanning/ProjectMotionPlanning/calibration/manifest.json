@@ -1,0 +1,17 @@
+{
+  "model_sha256": "a5360a2c1b8a160b00582104604d425b1f709e5bdd19616abf444d15103ae3b5",
+  "resource_sha256": "6e6a5353769bfeb8ee75adabb92975b039f35900502c9be66f3a690487b3d903",
+  "raw_bytes": 16425574,
+  "options": {
+    "representation": "arc_clock",
+    "slope": "pooled",
+    "cnt_interpolation": "linear",
+    "q_speed": "log"
+  },
+  "windows": [
+    "ED2026",
+    "ED2074",
+    "ED2422"
+  ],
+  "scope": "Three fixed 17-pose ED windows; geometry only; no time calibration installed"
+}

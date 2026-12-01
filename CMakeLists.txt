@@ -34,6 +34,10 @@ else()
     endforeach()
 endif()
 
+if(NOT UsingPrebuilt_${PACKAGE_NAME} AND TARGET ProjectMotionPlanning)
+    add_subdirectory(NativePlanning)
+endif()
+
 if(ExportPacakge${PACKAGE_NAME} AND NOT UsingPrebuilt_${PACKAGE_NAME})
     include(CMakePackageConfigHelpers)
     set(SUPPORTED_COMPONENTS ${${PACKAGE_NAME}_PublicComponents})
